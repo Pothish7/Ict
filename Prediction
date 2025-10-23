@@ -1,0 +1,117 @@
+# app.py  —  fixed version
+import streamlit as st
+import pandas as pd
+import numpy as np
+from PIL import Image
+import cv2
+import pytesseract
+import matplotlib.pyplot as plt
+import base64
+
+# ---------- Page setup ----------
+st.set_page_config(page_title="ICT Image Trader", layout="wide")
+st.title("📈 ICT Image Trader")
+st.write("Upload a chart screenshot → choose timeframe → get ICT-style trade hints (experimental).")
+
+# ---------- Helper functions ----------
+def preprocess_image(image):
+    img = np.array(image.convert("RGB"))[:, :, ::-1]     # RGB → BGR
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    return cv2.GaussianBlur(gray, (5, 5), 0)
+
+def extract_prices(image):
+    gray = preprocess_image(image)
+    h, w = gray.shape
+
+    # --- read price axis using OCR (optional) ---
+    y_min, y_max = None, None
+    try:
+        txt = pytesseract.image_to_string(gray, config="--psm 6")
+        nums = [float(x) for x in __import__("re").findall(r"[-+]?\d*\.\d+|\d+", txt)]
+        if nums:
+            y_min, y_max = min(nums), max(nums)
+    except Exception:
+        pass
+
+    # --- edge detection ---
+    edges = cv2.Canny(gray, 50, 150)
+    cnts, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    mask = np.zeros_like(gray)
+    for c in cnts:
+        if cv2.contourArea(c) > (h * w) * 0.0003:
+            cv2.drawContours(mask, [c], -1, 255, 2)
+
+    xs, ys = [], []
+    for x in range(int(w * 0.2), w - 2):
+        pts = np.where(mask[:, x] > 0)[0]
+        if pts.size > 0:
+            xs.append(x)
+            ys.append(pts.mean())
+
+    if len(xs) < 10:
+        return None, "❌ Could not detect enough price points. Use a clearer screenshot."
+
+    # --- map pixel Y → price scale ---
+    arr = np.array(ys)
+    if y_min is not None and y_max is not None and y_max != y_min:
+        prices = y_max - (arr - arr.min()) / (arr.max() - arr.min()) * (y_max - y_min)
+    else:
+        prices = (1 - (arr - arr.min()) / (arr.max() - arr.min())) * 100 + 100
+
+    df = pd.DataFrame({
+        "close": prices,
+        "open": np.roll(prices, 1),
+        "high": prices * 1.0005,
+        "low": prices * 0.9995
+    })
+    df.iloc[0] = df.iloc[1]
+    return df, None
+
+def detect_signals(df):
+    signals = []
+    for i in range(2, len(df)):
+        prev, curr = df.iloc[i - 1], df.iloc[i]
+        # Bullish shift
+        if curr["close"] > prev["high"] and curr["close"] > df.iloc[i - 2]["high"]:
+            sl = df.iloc[i - 1]["low"]
+            entry = curr["close"]
+            tp = entry + (entry - sl) * 2
+            signals.append({"Index": i, "Type": "LONG", "Entry": entry, "SL": sl, "TP": tp})
+        # Bearish shift
+        elif curr["close"] < prev["low"] and curr["close"] < df.iloc[i - 2]["low"]:
+            sl = df.iloc[i - 1]["high"]
+            entry = curr["close"]
+            tp = entry - (sl - entry) * 2
+            signals.append({"Index": i, "Type": "SHORT", "Entry": entry, "SL": sl, "TP": tp})
+    return signals
+
+def plot_signals(df, signals):
+    fig, ax = plt.subplots(figsize=(10, 4))
+    ax.plot(df.index, df["close"], label="Close", color="blue")
+    for s in signals:
+        color = "green" if s["Type"] == "LONG" else "red"
+        marker = "^" if s["Type"] == "LONG" else "v"
+        ax.scatter(s["Index"], s["Entry"], color=color, marker=marker, s=70)
+    ax.legend()
+    st.pyplot(fig)
+
+# ---------- UI ----------
+uploaded = st.file_uploader("Upload chart image (png/jpg)", type=["png", "jpg", "jpeg"])
+timeframe = st.selectbox("Timeframe", ["1m", "5m", "15m", "1h", "1d"], index=2)
+
+if uploaded:
+    image = Image.open(uploaded)
+    st.image(image, caption="Uploaded Chart", use_column_width=True)
+    df, err = extract_prices(image)
+    if err:
+        st.warning(err)
+    else:
+        signals = detect_signals(df)
+        plot_signals(df, signals)
+        if signals:
+            st.subheader("Detected ICT-style Signals")
+            st.dataframe(pd.DataFrame(signals))
+        else:
+            st.info("No clear structure shift found — try another chart or timeframe.")
+else:
+    st.info("📤 Upload a chart image to begin analysis.")
